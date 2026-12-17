@@ -1,4 +1,4 @@
-# superserver-ffmpeg
+# mdex-server-ffmpeg
 
 Hardware ffmpeg builds for the Superserver Docker image, built on GitHub Actions from the pinned sources in `versions.env`:
 
