@@ -2,8 +2,10 @@
 # Builds one hardware ffmpeg for the Superserver image and packs it as
 # out/ffmpeg-hw-<arch>.tar.xz (+ .sha256). Run inside debian:bookworm, the
 # same Debian the Superserver image uses, so the system libraries it links
-# (opus, lame, dav1d, libass, freetype, libdrm) are the ones the image
-# already has through Debian's/Raspberry Pi's ffmpeg packages.
+# are the ones the image already has through Debian's/Raspberry Pi's ffmpeg
+# packages. The external libraries are the shared mdex minimum every mdex
+# ffmpeg carries (TLS, dav1d, libvpx, libass/freetype/fribidi/harfbuzz,
+# libxml2, libzvbi) plus opus and lame for audio conversion.
 #   nvidia   (amd64): NVENC/NVDEC/CUVID
 #   rockchip (arm64): Rockchip MPP encode/decode (needs the Rockchip kernel)
 # The image keeps its normal ffmpeg; a wrapper runs this one only when the
@@ -19,7 +21,8 @@ mkdir -p "$src" "$here/out"
 apt-get update
 apt-get install -y --no-install-recommends \
   build-essential pkg-config nasm git ca-certificates cmake xz-utils \
-  libdrm-dev libopus-dev libmp3lame-dev libdav1d-dev libass-dev libfreetype-dev
+  libdrm-dev libopus-dev libmp3lame-dev libdav1d-dev libass-dev libfreetype-dev \
+  libgnutls28-dev libvpx-dev libxml2-dev libfribidi-dev libharfbuzz-dev libzvbi-dev
 
 case "$variant" in
   nvidia)
@@ -63,6 +66,8 @@ cd "$src/ffmpeg"
   --enable-version3 --enable-libdrm \
   --enable-libopus --enable-libmp3lame --enable-libdav1d \
   --enable-libass --enable-libfreetype \
+  --enable-gnutls --enable-libvpx --enable-libxml2 \
+  --enable-libfribidi --enable-libharfbuzz --enable-libzvbi \
   --extra-ldflags="$ldflags" $hw
 make -j"$(nproc)"
 make install
