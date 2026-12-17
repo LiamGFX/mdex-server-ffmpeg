@@ -35,7 +35,9 @@ case "$variant" in
     ;;
   rockchip)
     arch=arm64
-    git clone --depth 1 -b "$MPP_TAG" https://github.com/rockchip-linux/mpp.git "$src/mpp"
+    git init -q "$src/mpp"
+    git -C "$src/mpp" fetch -q --depth 1 https://github.com/nyanmisaka/mpp.git "$MPP_COMMIT"
+    git -C "$src/mpp" checkout -q FETCH_HEAD
     cmake -S "$src/mpp" -B "$src/mpp/build" -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_INSTALL_PREFIX="$prefix" -DBUILD_SHARED_LIBS=ON -DBUILD_TEST=OFF
     cmake --build "$src/mpp/build" -j"$(nproc)"
