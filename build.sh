@@ -1,6 +1,7 @@
 #!/bin/bash
 # Builds one hardware ffmpeg for the Superserver image and packs it as
-# out/ffmpeg-hw-<arch>.tar.xz (+ .sha256). Run inside debian:bookworm, the
+# out/ffmpeg-hw-<arch>.tar.xz (+ .sha256), or the MPEG-H ffmpeg as
+# out/ffmpeg-mpegh-<arch>.tar.xz. Run inside debian:bookworm, the
 # same Debian the Superserver image uses, so the system libraries it links
 # are the ones the image already has through Debian's/Raspberry Pi's ffmpeg
 # packages. The external libraries are the shared mdex minimum every mdex
@@ -8,6 +9,13 @@
 # libxml2, libzvbi) plus opus and lame for audio conversion.
 #   nvidia   (amd64): NVENC/NVDEC/CUVID
 #   rockchip (arm64): Rockchip MPP encode/decode (needs the Rockchip kernel)
+#   mpegh    (either): MPEG-H 3D Audio decoding through the Fraunhofer
+#            decoder (libmpeghdec), linked dynamically. The library is not
+#            in the package: the user supplies it and Superserver mounts it
+#            at /opt/ffmpeg-mpegh/lib, where this ffmpeg looks; without it
+#            this ffmpeg doesn't start and the server doesn't use it.
+#            FFmpeg files the decoder under "nonfree" (--enable-nonfree)
+#            out of strictness; shipped without the library (Liam, Dec 19).
 # The image keeps its normal ffmpeg; a wrapper runs this one only when the
 # device it needs exists, so machines without the hardware are unaffected.
 set -euo pipefail
@@ -15,6 +23,7 @@ variant=$1
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/versions.env"
 prefix=/opt/ffmpeg-hw
+[ "$variant" = mpegh ] && prefix=/opt/ffmpeg-mpegh
 src=/tmp/src
 mkdir -p "$src" "$here/out"
 
@@ -56,7 +65,28 @@ case "$variant" in
     # Find the bundled MPP library from ffmpeg's own folder at run time.
     ldflags="-Wl,-rpath,$prefix/lib"
     ;;
-  *) echo "usage: build.sh nvidia|rockchip" >&2; exit 2 ;;
+  mpegh)
+    arch=$(dpkg --print-architecture)
+    # The decoder is built and installed outside $prefix (a throwaway
+    # folder), so nothing of it can end up in the package; ffmpeg only
+    # needs its header and library to link against.
+    mpegh=/tmp/mpegh
+    git init -q "$src/mpeghdec"
+    git -C "$src/mpeghdec" fetch -q --depth 1 https://github.com/Fraunhofer-IIS/mpeghdec.git \
+      "$MPEGHDEC_COMMIT"
+    git -C "$src/mpeghdec" checkout -q FETCH_HEAD
+    cmake -S "$src/mpeghdec" -B "$src/mpeghdec/build" -DCMAKE_BUILD_TYPE=Release \
+      -DBUILD_SHARED_LIBS=ON -Dmpeghdec_BUILD_BINARIES=OFF -Dmpeghdec_BUILD_UIMANAGER=OFF \
+      -DCMAKE_INSTALL_PREFIX="$mpegh"
+    cmake --build "$src/mpeghdec/build" -j"$(nproc)"
+    cmake --install "$src/mpeghdec/build"
+    git clone --depth 1 -b "$FFMPEG_TAG" https://github.com/FFmpeg/FFmpeg.git "$src/ffmpeg"
+    export PKG_CONFIG_PATH="$mpegh/share/pkgconfig"
+    hw="--enable-nonfree --enable-libmpeghdec"
+    # The user's library, mounted by Superserver, is found here at run time.
+    ldflags="-Wl,-rpath,$prefix/lib"
+    ;;
+  *) echo "usage: build.sh nvidia|rockchip|mpegh" >&2; exit 2 ;;
 esac
 
 cd "$src/ffmpeg"
@@ -73,8 +103,17 @@ make -j"$(nproc)"
 make install
 strip "$prefix/bin/ffmpeg" "$prefix/bin/ffprobe"
 rm -rf "$prefix/include" "$prefix/share" "$prefix/lib/pkgconfig" "$prefix/lib"/*.a
-"$prefix/bin/ffmpeg" -hide_banner -version | head -1
+# The MPEG-H ffmpeg can only start with the decoder library present, which
+# here is in the throwaway folder (the user's copy is mounted at run time).
+LD_LIBRARY_PATH="${mpegh:+$mpegh/lib}" "$prefix/bin/ffmpeg" -hide_banner -version | head -1
 
-out="$here/out/ffmpeg-hw-$arch.tar.xz"
-tar -C /opt -cJf "$out" ffmpeg-hw
+name=$(basename "$prefix")   # ffmpeg-hw or ffmpeg-mpegh
+# Never ship the MPEG-H decoder (or any other library of it): stop the
+# build if one got into the package.
+if find "$prefix" -name 'libmpeghdec*' | grep -q .; then
+  echo "libmpeghdec is in $prefix: not packaging it" >&2
+  exit 1
+fi
+out="$here/out/$name-$arch.tar.xz"
+tar -C /opt -cJf "$out" "$name"
 (cd "$here/out" && sha256sum "$(basename "$out")" > "$(basename "$out").sha256")
