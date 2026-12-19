@@ -81,6 +81,9 @@ case "$variant" in
     cmake --build "$src/mpeghdec/build" -j"$(nproc)"
     cmake --install "$src/mpeghdec/build"
     git clone --depth 1 -b "$FFMPEG_TAG" https://github.com/FFmpeg/FFmpeg.git "$src/ffmpeg"
+    # The decoder renders to a layout we choose (5.1, 7.1, stereo) with its
+    # own renderer: patches/libmpeghdec-target-layout.patch.
+    git -C "$src/ffmpeg" apply "$here/patches/libmpeghdec-target-layout.patch"
     export PKG_CONFIG_PATH="$mpegh/share/pkgconfig"
     hw="--enable-nonfree --enable-libmpeghdec"
     # The user's library, mounted by Superserver, is found here at run time.

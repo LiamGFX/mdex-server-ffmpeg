@@ -1,0 +1,72 @@
+# mdex-server-ffmpeg patch (Dec 19), for the MPEG-H ffmpeg (build.sh mpegh):
+# a "target_layout" option on FFmpeg's libmpeghdec decoder, handed to
+# mpeghdecoder_init as the CICP target layout, so the Fraunhofer decoder's
+# own renderer makes 5.1, 7.1 or stereo instead of the stream's layout
+# (which FFmpeg's command line otherwise fixes). Applies to FFmpeg n9.1.
+diff --git a/libavcodec/libmpeghdec.c b/libavcodec/libmpeghdec.c
+index 29627b8..6967173 100644
+--- a/libavcodec/libmpeghdec.c
++++ b/libavcodec/libmpeghdec.c
+@@ -35,6 +35,7 @@
+ #include "libavutil/channel_layout.h"
+ #include "libavutil/frame.h"
+ #include "libavutil/mem.h"
++#include "libavutil/opt.h"
+ 
+ #include "codec_internal.h"
+ #include "decode.h"
+@@ -46,6 +47,10 @@
+ #define PER_CHANNEL_OUTBUF_SIZE (3072 * (MAX_LOST_FRAMES + 1))
+ 
+ typedef struct MPEGH3DADecContext {
++    const AVClass *class;
++    // Layout the decoder renders to (its own renderer, CICP target layout);
++    // unset: the stream's channel layout.
++    AVChannelLayout target_layout;
+     // pointer to the decoder
+     HANDLE_MPEGH_DECODER_CONTEXT decoder;
+ 
+@@ -88,6 +93,13 @@ static av_cold int mpegh3dadec_init(AVCodecContext *avctx)
+ 
+     MPEGH3DADecContext *s = avctx->priv_data;
+ 
++    if (s->target_layout.nb_channels > 0) {
++        int ret;
++        av_channel_layout_uninit(&avctx->ch_layout);
++        if ((ret = av_channel_layout_copy(&avctx->ch_layout, &s->target_layout)) < 0)
++            return ret;
++    }
++
+     if (avctx->ch_layout.nb_channels == 0) {
+         av_log(avctx, AV_LOG_ERROR, "Channel layout needs to be specified\n");
+         return AVERROR(EINVAL);
+@@ -196,6 +208,21 @@ static av_cold void mpegh3dadec_flush(AVCodecContext *avctx)
+         av_log(avctx, AV_LOG_WARNING, "mpeghdecoder_flush failed: %d\n", err);
+ }
+ 
++#define OFFSET(x) offsetof(MPEGH3DADecContext, x)
++#define AD AV_OPT_FLAG_AUDIO_PARAM | AV_OPT_FLAG_DECODING_PARAM
++static const AVOption options[] = {
++    { "target_layout", "Speaker layout the decoder renders to (one of the MPEG-H target layouts)",
++      OFFSET(target_layout), AV_OPT_TYPE_CHLAYOUT, { .str = NULL }, 0, 0, AD },
++    { NULL }
++};
++
++static const AVClass mpegh3dadec_class = {
++    .class_name = "libmpeghdec",
++    .item_name  = av_default_item_name,
++    .option     = options,
++    .version    = LIBAVUTIL_VERSION_INT,
++};
++
+ const FFCodec ff_libmpeghdec_decoder = {
+     .p.name         = "libmpeghdec",
+     CODEC_LONG_NAME("libmpeghdec (MPEG-H 3D Audio)"),
+@@ -204,6 +231,7 @@ const FFCodec ff_libmpeghdec_decoder = {
+     .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_DELAY,
+     .caps_internal  = FF_CODEC_CAP_INIT_CLEANUP,
+     .priv_data_size = sizeof(MPEGH3DADecContext),
++    .p.priv_class   = &mpegh3dadec_class,
+     .init           = mpegh3dadec_init,
+     FF_CODEC_DECODE_CB(mpegh3dadec_decode_frame),
+     .flush          = mpegh3dadec_flush,
