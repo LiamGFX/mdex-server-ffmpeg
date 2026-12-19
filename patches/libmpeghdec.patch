@@ -1,0 +1,143 @@
+# mdex-server-ffmpeg patch (Dec 19) to FFmpeg's libmpeghdec decoder, for
+# the hardware builds (FFmpeg n9.1 and the Rockchip fork, whose wrapper is
+# the same):
+#  - the Fraunhofer decoder library is loaded with dlopen when the first
+#    MPEG-H track is opened ($MPEGHDEC_LIBRARY, else libmpeghdec.so), not
+#    linked: ffmpeg starts and works without it, and only MPEG-H decoding
+#    fails. With -Wl,--as-needed (build.sh) nothing records it as needed;
+#  - a "target_layout" option, handed to mpeghdecoder_init as the CICP
+#    target layout, so the decoder's own renderer makes 5.1, 7.1 or stereo.
+diff --git a/libavcodec/libmpeghdec.c b/libavcodec/libmpeghdec.c
+index 29627b8..aa26da1 100644
+--- a/libavcodec/libmpeghdec.c
++++ b/libavcodec/libmpeghdec.c
+@@ -29,23 +29,78 @@
+  * FFmpeg Software does not imply any right to redistribute the MPEG-H Software
+  * under the LGPL-2.1.
+  */
++#include <dlfcn.h>
++#include <stdlib.h>
+ #include <string.h>
+ #include <mpeghdec/mpeghdecoder.h>
+ 
+ #include "libavutil/channel_layout.h"
+ #include "libavutil/frame.h"
+ #include "libavutil/mem.h"
++#include "libavutil/opt.h"
++#include "libavutil/thread.h"
+ 
+ #include "codec_internal.h"
+ #include "decode.h"
+ #include "mpegaudiodata.h"
+ #include "profiles.h"
+ 
++// The decoder library is loaded when the first MPEG-H track is opened
++// (dlopen), not linked: an ffmpeg built with this decoder then starts and
++// works without the library, and only MPEG-H decoding fails. The path is
++// $MPEGHDEC_LIBRARY, else libmpeghdec.so from the usual library search.
++static struct {
++    __typeof__(mpeghdecoder_init) *init;
++    __typeof__(mpeghdecoder_destroy) *destroy;
++    __typeof__(mpeghdecoder_setMhaConfig) *setMhaConfig;
++    __typeof__(mpeghdecoder_processTimescale) *processTimescale;
++    __typeof__(mpeghdecoder_flushAndGet) *flushAndGet;
++    __typeof__(mpeghdecoder_getSamples) *getSamples;
++    __typeof__(mpeghdecoder_flush) *flush;
++} mpegh_api;
++static AVOnce mpegh_api_once = AV_ONCE_INIT;
++
++static void mpegh_api_load(void)
++{
++    const char *path = getenv("MPEGHDEC_LIBRARY");
++    void *lib = dlopen(path && *path ? path : "libmpeghdec.so", RTLD_NOW | RTLD_LOCAL);
++    if (!lib)
++        return;
++#define LOAD(name) \
++    if (!(mpegh_api.name = (__typeof__(mpegh_api.name))dlsym(lib, "mpeghdecoder_" #name))) \
++        goto fail
++    LOAD(init);
++    LOAD(destroy);
++    LOAD(setMhaConfig);
++    LOAD(processTimescale);
++    LOAD(flushAndGet);
++    LOAD(getSamples);
++    LOAD(flush);
++#undef LOAD
++    return;
++fail:
++    memset(&mpegh_api, 0, sizeof(mpegh_api));
++    dlclose(lib);
++}
++
++// Every call below goes through the loaded library.
++#define mpeghdecoder_init             mpegh_api.init
++#define mpeghdecoder_destroy          mpegh_api.destroy
++#define mpeghdecoder_setMhaConfig     mpegh_api.setMhaConfig
++#define mpeghdecoder_processTimescale mpegh_api.processTimescale
++#define mpeghdecoder_flushAndGet      mpegh_api.flushAndGet
++#define mpeghdecoder_getSamples       mpegh_api.getSamples
++#define mpeghdecoder_flush            mpegh_api.flush
++
+ #define MAX_LOST_FRAMES 2
+ // max framesize * (max delay frames + 1)
+ #define PER_CHANNEL_OUTBUF_SIZE (3072 * (MAX_LOST_FRAMES + 1))
+ 
+ typedef struct MPEGH3DADecContext {
++    const AVClass *class;
++    // Layout the decoder renders to (its own renderer, CICP target layout);
++    // unset: the stream's channel layout.
++    AVChannelLayout target_layout;
+     // pointer to the decoder
+     HANDLE_MPEGH_DECODER_CONTEXT decoder;
+ 
+@@ -88,6 +143,20 @@ static av_cold int mpegh3dadec_init(AVCodecContext *avctx)
+ 
+     MPEGH3DADecContext *s = avctx->priv_data;
+ 
++    ff_thread_once(&mpegh_api_once, mpegh_api_load);
++    if (!mpegh_api.init) {
++        av_log(avctx, AV_LOG_ERROR, "The MPEG-H decoder library (libmpeghdec.so) "
++               "could not be loaded\n");
++        return AVERROR(ENOSYS);
++    }
++
++    if (s->target_layout.nb_channels > 0) {
++        int ret;
++        av_channel_layout_uninit(&avctx->ch_layout);
++        if ((ret = av_channel_layout_copy(&avctx->ch_layout, &s->target_layout)) < 0)
++            return ret;
++    }
++
+     if (avctx->ch_layout.nb_channels == 0) {
+         av_log(avctx, AV_LOG_ERROR, "Channel layout needs to be specified\n");
+         return AVERROR(EINVAL);
+@@ -196,6 +265,21 @@ static av_cold void mpegh3dadec_flush(AVCodecContext *avctx)
+         av_log(avctx, AV_LOG_WARNING, "mpeghdecoder_flush failed: %d\n", err);
+ }
+ 
++#define OFFSET(x) offsetof(MPEGH3DADecContext, x)
++#define AD AV_OPT_FLAG_AUDIO_PARAM | AV_OPT_FLAG_DECODING_PARAM
++static const AVOption options[] = {
++    { "target_layout", "Speaker layout the decoder renders to (one of the MPEG-H target layouts)",
++      OFFSET(target_layout), AV_OPT_TYPE_CHLAYOUT, { .str = NULL }, 0, 0, AD },
++    { NULL }
++};
++
++static const AVClass mpegh3dadec_class = {
++    .class_name = "libmpeghdec",
++    .item_name  = av_default_item_name,
++    .option     = options,
++    .version    = LIBAVUTIL_VERSION_INT,
++};
++
+ const FFCodec ff_libmpeghdec_decoder = {
+     .p.name         = "libmpeghdec",
+     CODEC_LONG_NAME("libmpeghdec (MPEG-H 3D Audio)"),
+@@ -204,6 +288,7 @@ const FFCodec ff_libmpeghdec_decoder = {
+     .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_DELAY,
+     .caps_internal  = FF_CODEC_CAP_INIT_CLEANUP,
+     .priv_data_size = sizeof(MPEGH3DADecContext),
++    .p.priv_class   = &mpegh3dadec_class,
+     .init           = mpegh3dadec_init,
+     FF_CODEC_DECODE_CB(mpegh3dadec_decode_frame),
+     .flush          = mpegh3dadec_flush,
