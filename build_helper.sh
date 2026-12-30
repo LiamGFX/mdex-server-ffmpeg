@@ -4,14 +4,19 @@
 # video encoders. Packs it as out/ffmpeg-helper-<os>-<arch>.tar.xz (+ .sha256).
 #   windows: Media Foundation (and NVIDIA on x64); run in an MSYS2 CLANG64
 #            or CLANGARM64 shell
-#   macos:   VideoToolbox, on Apple silicon and Intel
-# The computer it runs on decides the architecture: every build is native.
+#   macos:   VideoToolbox; run on an Apple silicon Mac for both kinds
+#            (macos arm64, macos x64). Intel is built there too because
+#            Homebrew, which the tools come from, dropped Intel in September
+#            2026 and GitHub drops its Intel Macs in 2027. Rosetta runs the
+#            checks on the Intel program.
+# On Windows the shell decides the architecture.
 #
 # It is one program that needs nothing installed. It only encodes video:
 # sound, subtitles and MPEG-H stay on the server, so it leaves out most of
 # the libraries build.sh has, and TLS too, because the video comes from
 # mdex-server over the home network's plain HTTP, as it does for casting.
 set -euo pipefail
+usage="usage: build_helper.sh windows | macos arm64 | macos x64"
 os=${1:-}
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/versions.env"
@@ -29,19 +34,12 @@ fetch() {
     --recurse-submodules --shallow-submodules "$1" "$src/$3"
 }
 
-case "$(uname -m)" in
-  arm64|aarch64) arch=arm64; ff_arch=aarch64 ;;
-  x86_64)        arch=x64;   ff_arch=x86_64 ;;
-  *) echo "no build for $(uname -m)" >&2; exit 2 ;;
-esac
-
 export CC=clang CXX=clang++
 zimg_host=()
+dav1d_cross=()
 filters=
 case "$os" in
   windows)
-    # MSYS2 says x86_64 for its own programs on Windows arm64 too; the
-    # chosen environment names the real target.
     case "${MSYSTEM:-}" in
       CLANGARM64) arch=arm64; ff_arch=aarch64 ;;
       CLANG64)    arch=x64;   ff_arch=x86_64 ;;
@@ -72,25 +70,51 @@ case "$os" in
   macos)
     exe=
     jobs=$(sysctl -n hw.ncpu)
-    # The oldest macOS the program starts on: the first one for Apple
-    # silicon, and the app's own minimum on Intel.
-    if [ "$arch" = arm64 ]; then
-      export MACOSX_DEPLOYMENT_TARGET=11.0
-    else
-      export MACOSX_DEPLOYMENT_TARGET=10.15
-    fi
     hw=(--enable-videotoolbox)
+    # MACOSX_DEPLOYMENT_TARGET: the oldest macOS the program starts on, the
+    # first one for Apple silicon and the app's own minimum on Intel.
+    case "${2:-}" in
+      arm64)
+        arch=arm64; ff_arch=aarch64
+        export MACOSX_DEPLOYMENT_TARGET=11.0
+        ;;
+      x64)
+        arch=x64; ff_arch=x86_64
+        export MACOSX_DEPLOYMENT_TARGET=10.15
+        CC="clang -arch x86_64"
+        CXX="clang++ -arch x86_64"
+        zimg_host=(--host=x86_64-apple-darwin)
+        hw+=(--enable-cross-compile --target-os=darwin --host-cc=clang)
+        cat > "$work/intel-mac.txt" <<'EOF'
+[binaries]
+c = ['clang', '-arch', 'x86_64']
+ar = 'ar'
+strip = 'strip'
+[host_machine]
+system = 'darwin'
+cpu_family = 'x86_64'
+cpu = 'x86_64'
+endian = 'little'
+EOF
+        dav1d_cross=(--cross-file "$work/intel-mac.txt")
+        ;;
+      *) echo "$usage" >&2; exit 2 ;;
+    esac
     encoders="h264_videotoolbox hevc_videotoolbox"
     ldflags=
     ;;
-  *) echo "usage: build_helper.sh windows|macos" >&2; exit 2 ;;
+  *) echo "$usage" >&2; exit 2 ;;
 esac
-export PKG_CONFIG_PATH=$prefix/lib/pkgconfig
+# Only our own libraries are looked for, not what Homebrew has.
+export PKG_CONFIG_LIBDIR=$prefix/lib/pkgconfig
+
+# ${a[@]+"${a[@]}"} below: macOS' bash 3.2 calls an empty array unset.
 
 fetch https://github.com/videolan/dav1d.git "$DAV1D_TAG" dav1d
 meson setup "$src/dav1d/build" "$src/dav1d" --prefix="$prefix" --libdir=lib \
   --buildtype=release --default-library=static \
-  -Denable_tools=false -Denable_tests=false
+  -Denable_tools=false -Denable_tests=false \
+  ${dav1d_cross[@]+"${dav1d_cross[@]}"}
 ninja -C "$src/dav1d/build" install
 
 fetch https://github.com/sekrit-twc/zimg.git "$ZIMG_TAG" zimg
@@ -100,8 +124,11 @@ fetch https://github.com/sekrit-twc/zimg.git "$ZIMG_TAG" zimg
   # STL_LIBS: zimg is C++ and would name GCC's C++ library for the programs
   # that use it. ffmpeg is linked by the C++ compiler below instead (--ld),
   # which adds the right one by itself.
+  # -include exception: zimg 3.0.6 uses std::exception_ptr without naming
+  # its header, which newer C++ libraries (MSYS2's) no longer add for it.
+  # Fixed in zimg after 3.0.6; -O2 is what its configure would set.
   ./configure --prefix="$prefix" --disable-shared --enable-static STL_LIBS= \
-    ${zimg_host[@]+"${zimg_host[@]}"}   # empty on macOS, whose bash 3.2 calls that unset
+    CXXFLAGS="-O2 -include exception" ${zimg_host[@]+"${zimg_host[@]}"}
   make -j"$jobs"
   make install
 )
