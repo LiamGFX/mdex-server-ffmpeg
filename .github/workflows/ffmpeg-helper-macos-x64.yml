@@ -9,11 +9,12 @@ permissions:
   contents: write
 jobs:
   build:
-    runs-on: macos-15-intel
+    # An Apple silicon Mac: see build_helper.sh.
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - run: brew install meson ninja autoconf automake libtool pkgconf nasm
-      - run: bash build_helper.sh macos
+      - run: bash build_helper.sh macos x64
       - uses: actions/upload-artifact@v4
         with:
           name: ffmpeg-helper-macos-x64

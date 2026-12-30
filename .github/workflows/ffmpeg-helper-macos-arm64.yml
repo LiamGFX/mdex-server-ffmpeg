@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: brew install meson ninja autoconf automake libtool pkgconf
-      - run: bash build_helper.sh macos
+      - run: bash build_helper.sh macos arm64
       - uses: actions/upload-artifact@v4
         with:
           name: ffmpeg-helper-macos-arm64
