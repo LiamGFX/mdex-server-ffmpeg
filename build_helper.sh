@@ -37,6 +37,7 @@ esac
 
 export CC=clang CXX=clang++
 zimg_host=()
+filters=
 case "$os" in
   windows)
     # MSYS2 says x86_64 for its own programs on Windows arm64 too; the
@@ -58,8 +59,11 @@ case "$os" in
       make -C "$src/nv-codec-headers" install PREFIX="$prefix"
       # NVENC/NVDEC load the driver's libraries at run time (nothing NVIDIA
       # is linked or shipped).
-      hw+=(--enable-ffnvcodec --enable-nvenc --enable-nvdec --enable-cuvid)
+      # cuda-llvm: clang compiles the filters that resize and deinterlace on
+      # the card.
+      hw+=(--enable-ffnvcodec --enable-nvenc --enable-nvdec --enable-cuvid --enable-cuda-llvm)
       encoders="$encoders h264_nvenc hevc_nvenc"
+      filters="scale_cuda yadif_cuda"
     fi
     # The compiler's own runtime goes into the program: other computers
     # don't have MSYS2's.
@@ -130,6 +134,10 @@ cp "$src/zimg/COPYING" "$package/licences/zimg.txt"
 listing=$("$program" -hide_banner -encoders)
 for name in $encoders; do
   grep -q " $name " <<<"$listing" || { echo "encoder $name is missing" >&2; exit 1; }
+done
+listing=$("$program" -hide_banner -filters)
+for name in $filters; do
+  grep -q " $name " <<<"$listing" || { echo "filter $name is missing" >&2; exit 1; }
 done
 # A second of made-up HDR10 through the server's tone mapping
 # (video_transcode.py, _TONE_MAP_CHAIN).
